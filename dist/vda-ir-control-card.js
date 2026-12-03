@@ -1,8 +1,48 @@
 /**
  * VDA IR Control Management Card
  * A custom Lovelace card for managing IR boards, profiles, and devices
- * @version 1.9.0
+ * @version 1.9.1
  */
+
+const VDA_DEBUG = false;
+const vdaLog = (...args) => { if (VDA_DEBUG) console.log(...args); };
+const VDA_REQUEST_TIMEOUT_MS = 8000;
+
+async function vdaFetch(hass, url, options = {}) {
+  const auth = hass && hass.auth;
+  const withAuth = () => ({ ...options, headers: { ...(options.headers || {}), ...(auth && auth.data ? { 'Authorization': `Bearer ${auth.data.access_token}` } : {}) } });
+  try { if (auth && auth.expired && auth.refreshAccessToken) await auth.refreshAccessToken(); } catch (e) {}
+  let resp = await fetch(url, withAuth());
+  if (resp.status === 401 && auth && auth.refreshAccessToken) {
+    try { await auth.refreshAccessToken(); resp = await fetch(url, withAuth()); } catch (e) {}
+  }
+  return resp;
+}
+
+// Loader method for each lazily loaded dataset
+const VDA_LOADERS = {
+  boards: '_loadBoards',
+  profiles: '_loadProfiles',
+  builtin: '_loadBuiltinProfiles',
+  community: '_loadCommunityProfiles',
+  devices: '_loadDevices',
+  serial: '_loadSerialDevices',
+  serialProfiles: '_loadSerialProfiles',
+  groups: '_loadDeviceGroups',
+  ha: '_loadHADevices',
+  haFamilies: '_loadHADeviceFamilies',
+};
+
+// Fast datasets each tab needs (and that its modals need). Boards are always loaded.
+// community_profiles is slow (remote) and is loaded separately without blocking.
+const VDA_TAB_DEPS = {
+  boards: [],
+  profiles: ['profiles', 'builtin'],
+  devices: ['devices', 'profiles', 'builtin', 'serial'],
+  serial: ['serial', 'serialProfiles'],
+  groups: ['groups', 'devices', 'serial'],
+  hadevices: ['ha', 'haFamilies', 'serial'],
+};
 
 class VDAIRControlCard extends HTMLElement {
   constructor() {
@@ -47,13 +87,26 @@ class VDAIRControlCard extends HTMLElement {
       builtin: false,
       custom: true
     };
+    // Lazy loading state
+    this._loaded = {};          // dataset key -> true once successfully loaded
+    this._inflight = {};        // dataset key -> pending promise
+    this._tabLoading = false;   // active tab's own data still loading
+    this._communityLoading = false;
+    this._portsLoading = false;
+    this._portsReq = 0;
+    this._portTok = { learn: 0, out: 0 };
+    this._learnPortsPending = false;
+    this._outPortsPending = false;
+    this._boardPortsInflight = {};
   }
 
   set hass(hass) {
+    // Only store the new hass object. The card renders from its own data/state,
+    // never from hass state changes, so this must not trigger a re-render.
     this._hass = hass;
     if (!this._initialized) {
       this._initialized = true;
-      this._loadData();
+      this._showActiveTab();
     }
   }
 
@@ -61,71 +114,94 @@ class VDAIRControlCard extends HTMLElement {
     this._config = config;
   }
 
-  static getConfigElement() {
-    return document.createElement('vda-ir-control-card-editor');
-  }
-
   static getStubConfig() {
     return {};
   }
 
-  async _loadData() {
-    await Promise.all([
-      this._loadBoards(),
-      this._loadProfiles(),
-      this._loadBuiltinProfiles(),
-      this._loadCommunityProfiles(),
-      this._loadDevices(),
-      this._loadGPIOPins(),
-      this._loadSerialDevices(),
-      this._loadSerialProfiles(),
-      this._loadDeviceGroups(),
-      this._loadHADevices(),
-      this._loadHADeviceFamilies(),
-    ]);
+  // ---- Lazy data loading -------------------------------------------------
+
+  _tabDeps(tab) {
+    return ['boards', ...(VDA_TAB_DEPS[tab] || [])];
+  }
+
+  // Load datasets that are not loaded yet (cached in the instance; in-flight requests are shared)
+  _ensure(keys) {
+    return Promise.all(keys.map(k => {
+      if (this._loaded[k]) return Promise.resolve();
+      if (!this._inflight[k]) {
+        this._inflight[k] = this[VDA_LOADERS[k]]().catch(() => {}).finally(() => { delete this._inflight[k]; });
+      }
+      return this._inflight[k];
+    }));
+  }
+
+  // GET JSON with a timeout; never throws. Returns { ok, status, data }.
+  async _getJSON(url, errorLabel) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), VDA_REQUEST_TIMEOUT_MS);
+    try {
+      const resp = await vdaFetch(this._hass, url, { signal: controller.signal });
+      if (!resp.ok) return { ok: false, status: resp.status, data: null };
+      const data = await resp.json();
+      return { ok: true, status: resp.status, data: data || {} };
+    } catch (e) {
+      if (errorLabel) console.error(errorLabel, e);
+      return { ok: false, status: 0, data: null };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  _renderIfIdle() {
+    // Do not wipe an open modal (and any text being typed in it)
+    if (!this._modal) this._render();
+  }
+
+  _switchTab(tab) {
+    this._activeTab = tab;
+    this._selectedBoard = null;
+    this._selectedProfile = null;
+    this._showActiveTab();
+  }
+
+  // Render the active tab immediately; fill in its data as soon as it arrives.
+  _showActiveTab() {
+    const tab = this._activeTab;
+    const deps = this._tabDeps(tab);
+    if (tab === 'profiles') {
+      // Remote/slow: never blocks the tab, fills in its own section when it arrives
+      this._ensure(['community']).then(() => {
+        if (this._activeTab === 'profiles' && !this._tabLoading) this._renderIfIdle();
+      });
+    }
+    const ready = deps.every(k => this._loaded[k]);
+    this._tabLoading = !ready;
     this._render();
+    if (!ready) {
+      this._ensure(deps).then(() => {
+        if (this._activeTab !== tab) return;
+        this._tabLoading = false;
+        this._renderIfIdle();
+      });
+    }
   }
 
   async _loadGPIOPins(boardType = 'poe_iso') {
-    try {
-      const resp = await fetch(`/api/vda_ir_control/gpio_pins?board_type=${boardType}`, {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        this._gpioPins = data.pins || [];
-        this._reservedPins = data.reserved || [];
-        this._currentBoardType = data.board_type || boardType;
-      } else {
-        this._gpioPins = [];
-        this._reservedPins = [];
-      }
-    } catch (e) {
-      console.error('Failed to load GPIO pins:', e);
+    const r = await this._getJSON(`/api/vda_ir_control/gpio_pins?board_type=${boardType}`, 'Failed to load GPIO pins:');
+    if (r.ok) {
+      const data = r.data;
+      this._gpioPins = data.pins || [];
+      this._reservedPins = data.reserved || [];
+      this._currentBoardType = data.board_type || boardType;
+    } else {
       this._gpioPins = [];
       this._reservedPins = [];
     }
   }
 
   async _loadPortAssignments(boardId) {
-    try {
-      const resp = await fetch(`/api/vda_ir_control/port_assignments/${boardId}`, {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        this._portAssignments = data.assignments || {};
-      } else {
-        this._portAssignments = {};
-      }
-    } catch (e) {
-      console.error('Failed to load port assignments:', e);
-      this._portAssignments = {};
-    }
+    const r = await this._getJSON(`/api/vda_ir_control/port_assignments/${boardId}`, 'Failed to load port assignments:');
+    this._portAssignments = r.ok ? (r.data.assignments || {}) : {};
   }
 
   _getGPIOForPort(portNumber) {
@@ -135,71 +211,121 @@ class VDAIRControlCard extends HTMLElement {
     return pin;
   }
 
-  async _loadLearnInputPorts(boardId) {
-    try {
-      const resp = await fetch(`/api/vda_ir_control/ports/${boardId}`, {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        // Filter to only IR input ports
-        this._learnInputPorts = (data.ports || []).filter(p => p.mode === 'ir_input');
-      } else {
-        this._learnInputPorts = [];
-      }
-    } catch (e) {
-      console.error('Failed to load input ports:', e);
-      this._learnInputPorts = [];
+  // ports/{board} is proxied to the ESP32 and can be slow or time out; concurrent callers share one request
+  _fetchBoardPorts(boardId) {
+    if (!this._boardPortsInflight[boardId]) {
+      this._boardPortsInflight[boardId] = this._getJSON(`/api/vda_ir_control/ports/${boardId}`, 'Failed to load ports:')
+        .finally(() => { delete this._boardPortsInflight[boardId]; });
     }
+    return this._boardPortsInflight[boardId];
+  }
+
+  async _loadLearnInputPorts(boardId) {
+    const tok = ++this._portTok.learn;
+    this._learnPortsPending = true;
+    const r = await this._fetchBoardPorts(boardId);
+    if (tok !== this._portTok.learn) return; // superseded by a newer request
+    // Filter to only IR input ports
+    this._learnInputPorts = r.ok ? (r.data.ports || []).filter(p => p.mode === 'ir_input') : [];
+    this._learnPortsPending = false;
   }
 
   async _loadDeviceOutputPorts(boardId) {
-    try {
-      const resp = await fetch(`/api/vda_ir_control/ports/${boardId}`, {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        // Filter to only IR output ports
-        this._deviceOutputPorts = (data.ports || []).filter(p => p.mode === 'ir_output');
-      } else {
-        this._deviceOutputPorts = [];
-      }
-    } catch (e) {
-      console.error('Failed to load output ports:', e);
-      this._deviceOutputPorts = [];
-    }
+    const tok = ++this._portTok.out;
+    this._outPortsPending = true;
+    const r = await this._fetchBoardPorts(boardId);
+    if (tok !== this._portTok.out) return; // superseded by a newer request
+    // Filter to only IR output ports
+    this._deviceOutputPorts = r.ok ? (r.data.ports || []).filter(p => p.mode === 'ir_output') : [];
+    this._outPortsPending = false;
   }
 
+  // Start loading ports for a modal without blocking it; the port selector is patched in place
+  _loadModalPorts(kind, boardId) {
+    const p = kind === 'learn' ? this._loadLearnInputPorts(boardId) : this._loadDeviceOutputPorts(boardId);
+    p.then(() => this._patchPortGroup(kind));
+  }
+
+  _patchPortGroup(kind) {
+    const id = kind === 'learn' ? 'learn-port-wrap' : kind === 'edit' ? 'edit-device-port-wrap' : 'device-port-wrap';
+    const el = this.shadowRoot.getElementById(id);
+    if (!el) return;
+    if (kind === 'learn') el.innerHTML = this._learnPortInner();
+    else if (kind === 'edit') { if (this._modal && this._modal.editDevice) el.innerHTML = this._editDevicePortInner(this._modal.editDevice); }
+    else el.innerHTML = this._deviceOutputPortInner();
+  }
+
+  _learnPortInner() {
+    if (this._learnPortsPending) {
+      return `<select id="learn-port" disabled><option value="">Loading...</option></select>`;
+    }
+    return this._learnInputPorts.length > 0 ? `
+                <select id="learn-port">
+                  ${this._learnInputPorts.map(p => `
+                    <option value="${p.port}">${p.gpio_name || 'GPIO' + p.gpio} - ${p.name || 'Unnamed'}</option>
+                  `).join('')}
+                </select>
+              ` : `
+                <select id="learn-port" disabled>
+                  <option value="">No IR inputs configured</option>
+                </select>
+                <div style="font-size: 11px; color: var(--warning-color, #ff9800); margin-top: 4px;">
+                  Configure an IR input port on this board first (Boards tab → Configure Ports)
+                </div>
+              `;
+  }
+
+  _deviceOutputPortInner() {
+    if (this._outPortsPending) {
+      return `<select id="device-port" disabled><option value="">Loading...</option></select>`;
+    }
+    return this._deviceOutputPorts.length > 0 ? `
+                <select id="device-port">
+                  ${this._deviceOutputPorts.map(p => `
+                    <option value="${p.port}">${p.gpio_name || 'GPIO' + p.gpio} - ${p.name || 'Unnamed'}</option>
+                  `).join('')}
+                </select>
+              ` : `
+                <select id="device-port" disabled>
+                  <option value="">No IR outputs configured</option>
+                </select>
+                <div style="font-size: 11px; color: var(--warning-color, #ff9800); margin-top: 4px;">
+                  Configure an IR output port on this board first (Boards tab → Configure Ports)
+                </div>
+              `;
+  }
+
+  _editDevicePortInner(device) {
+    return (this._deviceOutputPorts.length > 0 && !this._outPortsPending) ? `
+                <select id="edit-device-port">
+                  ${this._deviceOutputPorts.map(p => `
+                    <option value="${p.port}" ${device.output_port === p.port ? 'selected' : ''}>${p.gpio_name || 'GPIO' + p.gpio} - ${p.name || 'Unnamed'}</option>
+                  `).join('')}
+                </select>
+              ` : `
+                <select id="edit-device-port" disabled>
+                  <option value="${device.output_port}">Port ${device.output_port}</option>
+                </select>
+              `;
+  }
+
+
   async _loadBoards() {
-    try {
-      const resp = await fetch('/api/vda_ir_control/boards', {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        this._boards = data.boards || [];
-      } else {
-        this._boards = [];
-      }
-    } catch (e) {
-      console.error('Failed to load boards:', e);
+    const r = await this._getJSON('/api/vda_ir_control/boards', 'Failed to load boards:');
+    if (r.ok) {
+      const data = r.data;
+      this._boards = data.boards || [];
+      this._loaded.boards = true;
+    } else {
       this._boards = [];
     }
   }
 
   async _changeBoardType(boardId, boardType) {
     try {
-      const resp = await fetch(`/api/vda_ir_control/boards/${boardId}`, {
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/boards/${boardId}`, {
         method: 'PUT',
         headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ board_type: boardType }),
@@ -226,44 +352,25 @@ class VDAIRControlCard extends HTMLElement {
   }
 
   async _loadProfiles() {
-    try {
-      // Fetch profiles via REST API
-      const resp = await fetch('/api/vda_ir_control/profiles', {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        this._profiles = data.profiles || [];
-      } else {
-        this._profiles = [];
-      }
-    } catch (e) {
-      console.error('Failed to load profiles:', e);
+    const r = await this._getJSON('/api/vda_ir_control/profiles', 'Failed to load profiles:');
+    if (r.ok) {
+      const data = r.data;
+      this._profiles = data.profiles || [];
+      this._loaded.profiles = true;
+    } else {
       this._profiles = [];
     }
   }
 
   async _loadBuiltinProfiles() {
-    try {
-      const resp = await fetch('/api/vda_ir_control/builtin_profiles', {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        this._builtinProfiles = data.profiles || [];
-        this._builtinManufacturers = data.available_manufacturers || [];
-        this._builtinDeviceTypes = data.available_device_types || [];
-      } else {
-        this._builtinProfiles = [];
-        this._builtinManufacturers = [];
-        this._builtinDeviceTypes = [];
-      }
-    } catch (e) {
-      console.error('Failed to load built-in profiles:', e);
+    const r = await this._getJSON('/api/vda_ir_control/builtin_profiles', 'Failed to load built-in profiles:');
+    if (r.ok) {
+      const data = r.data;
+      this._builtinProfiles = data.profiles || [];
+      this._builtinManufacturers = data.available_manufacturers || [];
+      this._builtinDeviceTypes = data.available_device_types || [];
+      this._loaded.builtin = true;
+    } else {
       this._builtinProfiles = [];
       this._builtinManufacturers = [];
       this._builtinDeviceTypes = [];
@@ -271,28 +378,24 @@ class VDAIRControlCard extends HTMLElement {
   }
 
   async _loadCommunityProfiles() {
+    this._communityLoading = true;
     try {
-      const resp = await fetch('/api/vda_ir_control/community_profiles', {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
-      if (resp.ok) {
-        const data = await resp.json();
+      const r = await this._getJSON('/api/vda_ir_control/community_profiles', 'Failed to load community profiles:');
+      if (r.ok) {
+        const data = r.data;
         this._communityProfiles = data.profiles || [];
         this._syncStatus = {
           last_sync: data.last_sync,
           manifest_version: data.manifest_version,
           repository_url: data.repository_url,
         };
+        this._loaded.community = true;
       } else {
         this._communityProfiles = [];
         this._syncStatus = null;
       }
-    } catch (e) {
-      console.error('Failed to load community profiles:', e);
-      this._communityProfiles = [];
-      this._syncStatus = null;
+    } finally {
+      this._communityLoading = false;
     }
   }
 
@@ -309,11 +412,8 @@ class VDAIRControlCard extends HTMLElement {
     this._render();
 
     try {
-      const resp = await fetch('/api/vda_ir_control/sync_profiles', {
+      const resp = await vdaFetch(this._hass, '/api/vda_ir_control/sync_profiles', {
         method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
       });
 
       if (resp.ok) {
@@ -344,24 +444,21 @@ class VDAIRControlCard extends HTMLElement {
     this._render();
 
     try {
-      console.log('Downloading profile:', profileId);
-      const resp = await fetch(`/api/vda_ir_control/download_profile/${profileId}`, {
+      vdaLog('Downloading profile:', profileId);
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/download_profile/${profileId}`, {
         method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
       });
 
-      console.log('Download response:', resp.status);
+      vdaLog('Download response:', resp.status);
       if (resp.ok) {
         const result = await resp.json();
-        console.log('Download result:', result);
+        vdaLog('Download result:', result);
         if (result.success) {
           // Reload community profiles to show updated download status
           await this._loadCommunityProfiles();
           // Reload builtin profiles since downloaded profiles appear there
           await this._loadBuiltinProfiles();
-          console.log('Profile downloaded successfully');
+          vdaLog('Profile downloaded successfully');
         } else {
           console.error('Failed to download profile:', result.message);
         }
@@ -378,11 +475,7 @@ class VDAIRControlCard extends HTMLElement {
 
   async _exportProfileForContribution(profileId) {
     try {
-      const resp = await fetch(`/api/vda_ir_control/export_profile/${profileId}`, {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/export_profile/${profileId}`);
 
       if (resp.ok) {
         const data = await resp.json();
@@ -422,237 +515,136 @@ class VDAIRControlCard extends HTMLElement {
   }
 
   async _loadDevices() {
-    try {
-      // Fetch devices via REST API
-      const resp = await fetch('/api/vda_ir_control/devices', {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        this._devices = data.devices || [];
-      } else {
-        this._devices = [];
-      }
-    } catch (e) {
-      console.error('Failed to load devices:', e);
+    const r = await this._getJSON('/api/vda_ir_control/devices', 'Failed to load devices:');
+    if (r.ok) {
+      const data = r.data;
+      this._devices = data.devices || [];
+      this._loaded.devices = true;
+    } else {
       this._devices = [];
     }
   }
 
   async _loadSerialDevices() {
-    try {
-      const resp = await fetch('/api/vda_ir_control/serial_devices', {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        this._serialDevices = data.devices || [];
-      } else {
-        this._serialDevices = [];
-      }
-    } catch (e) {
-      console.error('Failed to load serial devices:', e);
+    const r = await this._getJSON('/api/vda_ir_control/serial_devices', 'Failed to load serial devices:');
+    if (r.ok) {
+      const data = r.data;
+      this._serialDevices = data.devices || [];
+      this._loaded.serial = true;
+    } else {
       this._serialDevices = [];
     }
   }
 
   async _loadSerialProfiles() {
-    try {
-      const resp = await fetch('/api/vda_ir_control/serial_profiles', {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        this._serialProfiles = data.profiles || [];
-      } else {
-        this._serialProfiles = [];
-      }
-    } catch (e) {
-      console.error('Failed to load serial profiles:', e);
+    const r = await this._getJSON('/api/vda_ir_control/serial_profiles', 'Failed to load serial profiles:');
+    if (r.ok) {
+      const data = r.data;
+      this._serialProfiles = data.profiles || [];
+      this._loaded.serialProfiles = true;
+    } else {
       this._serialProfiles = [];
     }
   }
 
   async _loadDeviceGroups() {
-    try {
-      const resp = await fetch('/api/vda_ir_control/device_groups', {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        this._deviceGroups = data.groups || [];
-      } else {
-        this._deviceGroups = [];
-      }
-    } catch (e) {
-      console.error('Failed to load device groups:', e);
+    const r = await this._getJSON('/api/vda_ir_control/device_groups', 'Failed to load device groups:');
+    if (r.ok) {
+      const data = r.data;
+      this._deviceGroups = data.groups || [];
+      this._loaded.groups = true;
+    } else {
       this._deviceGroups = [];
     }
   }
 
   async _loadHADevices() {
-    try {
-      const resp = await fetch('/api/vda_ir_control/ha_devices', {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        this._haDevices = data.devices || [];
-      } else {
-        this._haDevices = [];
-      }
-    } catch (e) {
-      console.error('Failed to load HA devices:', e);
+    const r = await this._getJSON('/api/vda_ir_control/ha_devices', 'Failed to load HA devices:');
+    if (r.ok) {
+      const data = r.data;
+      this._haDevices = data.devices || [];
+      this._loaded.ha = true;
+    } else {
       this._haDevices = [];
     }
   }
 
   async _loadHADeviceFamilies() {
-    try {
-      const resp = await fetch('/api/vda_ir_control/ha_device_families', {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        this._haDeviceFamilies = data.families || {};
-      } else {
-        this._haDeviceFamilies = {};
-      }
-    } catch (e) {
-      console.error('Failed to load HA device families:', e);
+    const r = await this._getJSON('/api/vda_ir_control/ha_device_families', 'Failed to load HA device families:');
+    if (r.ok) {
+      const data = r.data;
+      this._haDeviceFamilies = data.families || {};
+      this._loaded.haFamilies = true;
+    } else {
       this._haDeviceFamilies = {};
     }
   }
 
   async _loadHAEntities() {
-    try {
-      const resp = await fetch('/api/vda_ir_control/ha_entities', {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        this._haEntities = data.entities || [];
-      } else {
-        this._haEntities = [];
-      }
-    } catch (e) {
-      console.error('Failed to load HA entities:', e);
-      this._haEntities = [];
-    }
+    const r = await this._getJSON('/api/vda_ir_control/ha_entities', 'Failed to load HA entities:');
+    this._haEntities = r.ok ? (r.data.entities || []) : [];
   }
 
   async _loadSerialDevice(deviceId) {
-    try {
-      const resp = await fetch(`/api/vda_ir_control/serial_devices/${deviceId}`, {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
-      if (resp.ok) {
-        return await resp.json();
-      }
-    } catch (e) {
-      console.error('Failed to load serial device:', e);
-    }
-    return null;
+    const r = await this._getJSON(`/api/vda_ir_control/serial_devices/${deviceId}`, 'Failed to load serial device:');
+    return r.ok ? r.data : null;
   }
 
   async _loadAvailableSerialPorts() {
-    try {
-      const resp = await fetch('/api/vda_ir_control/serial_ports', {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        this._availableSerialPorts = data.ports || [];
-      } else {
-        this._availableSerialPorts = [];
-      }
-    } catch (e) {
-      console.error('Failed to load serial ports:', e);
-      this._availableSerialPorts = [];
-    }
+    const r = await this._getJSON('/api/vda_ir_control/serial_ports', 'Failed to load serial ports:');
+    this._availableSerialPorts = r.ok ? (r.data.ports || []) : [];
   }
 
 
   async _loadPorts(boardId) {
-    try {
-      // Get board to know its type
-      const board = this._boards.find(b => b.board_id === boardId);
-      const boardType = board?.board_type || 'poe_iso';
+    const tok = ++this._portsReq;
+    // Get board to know its type
+    const board = this._boards.find(b => b.board_id === boardId);
+    const boardType = board?.board_type || 'poe_iso';
 
-      // Fetch ports via REST API, port assignments, and GPIO pins for this board type
-      const [portsResp] = await Promise.all([
-        fetch(`/api/vda_ir_control/ports/${boardId}`, {
-          headers: {
-            'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-          },
-        }),
+    // Fetch ports via REST API, port assignments, and GPIO pins for this board type (in parallel)
+    let ports = null;
+    try {
+      const [portsRes] = await Promise.all([
+        this._fetchBoardPorts(boardId),
         this._loadPortAssignments(boardId),
         this._loadGPIOPins(boardType),
       ]);
-      if (portsResp.ok) {
-        const data = await portsResp.json();
-        this._ports = data.ports || [];
-      } else {
-        // Try fetching directly from board IP
-        if (board && board.ip_address) {
-          try {
-            const directResp = await fetch(`http://${board.ip_address}/ports`);
-            if (directResp.ok) {
-              const data = await directResp.json();
-              this._ports = data.ports || [];
-            } else {
-              this._ports = [];
-            }
-          } catch (e) {
-            console.error('Failed to fetch ports directly from board:', e);
-            this._ports = [];
-          }
-        } else {
-          this._ports = [];
-        }
+      if (portsRes.ok) {
+        ports = portsRes.data.ports || [];
       }
-      this._render();
     } catch (e) {
       console.error('Failed to load ports:', e);
-      // Try fetching directly from board IP as last resort
-      const board = this._boards.find(b => b.board_id === boardId);
-      const boardType = board?.board_type || 'poe_iso';
-      await this._loadGPIOPins(boardType);
-      if (board && board.ip_address) {
-        try {
-          const directResp = await fetch(`http://${board.ip_address}/ports`);
-          if (directResp.ok) {
-            const data = await directResp.json();
-            this._ports = data.ports || [];
-          } else {
-            this._ports = [];
-          }
-        } catch (e2) {
-          console.error('Failed to fetch ports directly from board:', e2);
-          this._ports = [];
-        }
-      } else {
-        this._ports = [];
-      }
+    }
+    if (ports === null) {
+      // Try fetching directly from board IP
+      ports = await this._loadPortsDirect(board);
+    }
+    if (tok !== this._portsReq) return; // superseded by a newer board selection
+    this._ports = ports;
+    this._portsLoading = false;
+    if (this._activeTab === 'boards' && this._selectedBoard === boardId) {
       this._render();
+    }
+  }
+
+  async _loadPortsDirect(board) {
+    if (!board || !board.ip_address) return [];
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), VDA_REQUEST_TIMEOUT_MS);
+    try {
+      // Direct board request: plain fetch, no HA credentials are sent to the board
+      const directResp = await fetch(`http://${board.ip_address}/ports`, { signal: controller.signal });
+      if (directResp.ok) {
+        const data = await directResp.json();
+        return data.ports || [];
+      }
+      return [];
+    } catch (e) {
+      console.error('Failed to fetch ports directly from board:', e);
+      return [];
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -1105,6 +1097,13 @@ class VDAIRControlCard extends HTMLElement {
   }
 
   _renderTabContent(boards) {
+    if (this._tabLoading) {
+      return `
+        <div class="empty-state">
+          <p>Loading...</p>
+        </div>
+      `;
+    }
     switch (this._activeTab) {
       case 'boards':
         return this._renderBoardsTab(boards);
@@ -1170,7 +1169,7 @@ class VDAIRControlCard extends HTMLElement {
   }
 
   _renderPortConfig() {
-    if (this._ports.length === 0 && this._gpioPins.length === 0) {
+    if (this._portsLoading || (this._ports.length === 0 && this._gpioPins.length === 0)) {
       return `
         <div class="section">
           <div class="section-title">Port Configuration</div>
@@ -1255,7 +1254,7 @@ class VDAIRControlCard extends HTMLElement {
           <div style="display: flex; align-items: center; gap: 12px;">
             <span style="transition: transform 0.2s; transform: rotate(${this._expandedSections.community ? '90deg' : '0deg'}); display: inline-flex;"><svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/></svg></span>
             <span style="font-weight: 500;">Community Profiles</span>
-            <span class="badge badge-info">${this._communityProfiles.length}</span>
+            <span class="badge badge-info">${this._communityLoading ? '...' : this._communityProfiles.length}</span>
           </div>
           <button class="btn btn-secondary btn-small" data-action="sync-community-profiles" ${this._isSyncing ? 'disabled' : ''} onclick="event.stopPropagation()">
             ${this._isSyncing ? 'Syncing...' : 'Sync'}
@@ -1264,10 +1263,12 @@ class VDAIRControlCard extends HTMLElement {
         ${this._expandedSections.community ? `
           <div class="accordion-content" style="padding: 12px 16px; border-top: 1px solid var(--divider-color);">
             <p style="font-size: 12px; color: var(--secondary-text-color); margin-bottom: 12px;">
-              Last sync: ${this._formatLastSync(this._syncStatus?.last_sync)}
+              Last sync: ${this._communityLoading ? 'Loading...' : this._formatLastSync(this._syncStatus?.last_sync)}
               ${this._syncStatus?.repository_url ? ` • <a href="${this._syncStatus.repository_url}" target="_blank" style="color: var(--primary-color);">View Repository</a>` : ''}
             </p>
-            ${this._communityProfiles.length === 0 ? `
+            ${this._communityLoading && this._communityProfiles.length === 0 ? `
+              <p style="color: var(--secondary-text-color); font-size: 13px;">Loading community profiles...</p>
+            ` : this._communityProfiles.length === 0 ? `
               <p style="color: var(--secondary-text-color); font-size: 13px;">No community profiles synced. Click Sync to download.</p>
             ` : `
               <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px;">
@@ -1864,20 +1865,7 @@ class VDAIRControlCard extends HTMLElement {
             </div>
             <div class="form-group">
               <label>Output Port</label>
-              ${this._deviceOutputPorts.length > 0 ? `
-                <select id="device-port">
-                  ${this._deviceOutputPorts.map(p => `
-                    <option value="${p.port}">${p.gpio_name || 'GPIO' + p.gpio} - ${p.name || 'Unnamed'}</option>
-                  `).join('')}
-                </select>
-              ` : `
-                <select id="device-port" disabled>
-                  <option value="">No IR outputs configured</option>
-                </select>
-                <div style="font-size: 11px; color: var(--warning-color, #ff9800); margin-top: 4px;">
-                  Configure an IR output port on this board first (Boards tab → Configure Ports)
-                </div>
-              `}
+              <div id="device-port-wrap">${this._deviceOutputPortInner()}</div>
             </div>
           </div>
 
@@ -1923,20 +1911,7 @@ class VDAIRControlCard extends HTMLElement {
             </div>
             <div class="form-group">
               <label>IR Input Port</label>
-              ${this._learnInputPorts.length > 0 ? `
-                <select id="learn-port">
-                  ${this._learnInputPorts.map(p => `
-                    <option value="${p.port}">${p.gpio_name || 'GPIO' + p.gpio} - ${p.name || 'Unnamed'}</option>
-                  `).join('')}
-                </select>
-              ` : `
-                <select id="learn-port" disabled>
-                  <option value="">No IR inputs configured</option>
-                </select>
-                <div style="font-size: 11px; color: var(--warning-color, #ff9800); margin-top: 4px;">
-                  Configure an IR input port on this board first (Boards tab → Configure Ports)
-                </div>
-              `}
+              <div id="learn-port-wrap">${this._learnPortInner()}</div>
             </div>
           </div>
 
@@ -2368,11 +2343,10 @@ class VDAIRControlCard extends HTMLElement {
         ? `/api/vda_ir_control/network_devices/${matrixDeviceId}`
         : `/api/vda_ir_control/serial_devices/${matrixDeviceId}`;
 
-      const resp = await fetch(endpoint, {
-        headers: { 'Authorization': `Bearer ${this._hass.auth.data.access_token}` },
-      });
+      // The backend has no network_devices endpoint: skip the request and use the generic options
+      const resp = matrixType === 'network' ? null : await vdaFetch(this._hass, endpoint);
 
-      if (resp.ok) {
+      if (resp && resp.ok) {
         const device = await resp.json();
         const ports = isInput ? (device.matrix_inputs || []) : (device.matrix_outputs || []);
         const portType = isInput ? 'Input' : 'Output';
@@ -3055,15 +3029,14 @@ class VDAIRControlCard extends HTMLElement {
         : `/api/vda_ir_control/serial_devices/${deviceId}`;
 
       // Load matrix device and controlled devices in parallel
+      // (network_devices does not exist in the backend: no request, nothing to edit)
       const [matrixResp, devicesResp] = await Promise.all([
-        fetch(endpoint, {
-          headers: { 'Authorization': `Bearer ${this._hass.auth.data.access_token}` }
-        }),
-        fetch('/api/vda_ir_control/devices', {
-          headers: { 'Authorization': `Bearer ${this._hass.auth.data.access_token}` }
-        })
+        deviceType === 'network' ? Promise.resolve(null) : vdaFetch(this._hass, endpoint),
+        vdaFetch(this._hass, '/api/vda_ir_control/devices'),
+        this._ensure(['devices', 'serial', 'ha'])
       ]);
 
+      if (!matrixResp) return;
       if (matrixResp.ok) {
         const matrixDevice = await matrixResp.json();
 
@@ -3177,10 +3150,9 @@ class VDAIRControlCard extends HTMLElement {
         ? `/api/vda_ir_control/network_devices/${matrixDevice.device_id}`
         : `/api/vda_ir_control/serial_devices/${matrixDevice.device_id}`;
 
-      const resp = await fetch(endpoint, {
+      const resp = await vdaFetch(this._hass, endpoint, {
         method: 'PUT',
         headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({
@@ -3194,9 +3166,9 @@ class VDAIRControlCard extends HTMLElement {
       if (resp.ok) {
         // Sync controlled devices with matrix I/O assignments
         const linkedDevices = this._modal?.linkedDevices || [];
-        console.log('Saving matrix I/O - linkedDevices:', linkedDevices);
-        console.log('Saving matrix I/O - matrixInputs:', matrixInputs);
-        console.log('Saving matrix I/O - matrixOutputs:', matrixOutputs);
+        vdaLog('Saving matrix I/O - linkedDevices:', linkedDevices);
+        vdaLog('Saving matrix I/O - matrixInputs:', matrixInputs);
+        vdaLog('Saving matrix I/O - matrixOutputs:', matrixOutputs);
 
         // Update devices assigned to inputs
         for (const input of matrixInputs) {
@@ -3244,7 +3216,7 @@ class VDAIRControlCard extends HTMLElement {
   }
 
   async _updateDeviceMatrixLink(deviceId, matrixDeviceId, matrixDeviceType, portType, port) {
-    console.log(`Updating device ${deviceId} matrix link:`, { matrixDeviceId, matrixDeviceType, portType, port });
+    vdaLog(`Updating device ${deviceId} matrix link:`, { matrixDeviceId, matrixDeviceType, portType, port });
     try {
       // Check if this is an HA device
       const isHADevice = this._haDevices.some(d => d.device_id === deviceId);
@@ -3253,10 +3225,9 @@ class VDAIRControlCard extends HTMLElement {
 
       if (isHADevice) {
         // Update HA device via API
-        const resp = await fetch(`/api/vda_ir_control/ha_devices/${deviceId}`, {
+        const resp = await vdaFetch(this._hass, `/api/vda_ir_control/ha_devices/${deviceId}`, {
           method: 'PUT',
           headers: {
-            'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({
@@ -3268,13 +3239,13 @@ class VDAIRControlCard extends HTMLElement {
         if (!resp.ok) {
           console.error(`Failed to update HA device ${deviceId}`);
         } else {
-          console.log(`Successfully updated HA device ${deviceId}`);
+          vdaLog(`Successfully updated HA device ${deviceId}`);
         }
       } else if (isSerialDevice) {
         // Serial devices don't need to store matrix link info on themselves
         // The matrix stores which device is on which output
         // So we just log and skip updating the serial device itself
-        console.log(`Serial device ${deviceId} assigned to matrix output - no device update needed`);
+        vdaLog(`Serial device ${deviceId} assigned to matrix output - no device update needed`);
       } else {
         // Update IR device via service
         await this._hass.callService('vda_ir_control', 'update_device', {
@@ -3284,7 +3255,7 @@ class VDAIRControlCard extends HTMLElement {
           matrix_port_type: portType,
           matrix_port: port
         });
-        console.log(`Successfully updated IR device ${deviceId}`);
+        vdaLog(`Successfully updated IR device ${deviceId}`);
       }
     } catch (e) {
       console.error(`Failed to update device ${deviceId} matrix link:`, e);
@@ -3354,17 +3325,7 @@ class VDAIRControlCard extends HTMLElement {
             </div>
             <div class="form-group">
               <label>Output Port</label>
-              ${this._deviceOutputPorts.length > 0 ? `
-                <select id="edit-device-port">
-                  ${this._deviceOutputPorts.map(p => `
-                    <option value="${p.port}" ${device.output_port === p.port ? 'selected' : ''}>${p.gpio_name || 'GPIO' + p.gpio} - ${p.name || 'Unnamed'}</option>
-                  `).join('')}
-                </select>
-              ` : `
-                <select id="edit-device-port" disabled>
-                  <option value="${device.output_port}">Port ${device.output_port}</option>
-                </select>
-              `}
+              <div id="edit-device-port-wrap">${this._editDevicePortInner(device)}</div>
             </div>
           </div>
 
@@ -3906,11 +3867,10 @@ class VDAIRControlCard extends HTMLElement {
       return;
     }
 
-    // Load output ports for the device's board
+    // Load output ports for the device's board without blocking the modal
     this._deviceOutputPorts = [];
-    if (device.board_id) {
-      await this._loadDeviceOutputPorts(device.board_id);
-    }
+    this._outPortsPending = false;
+    const portsPromise = device.board_id ? this._loadDeviceOutputPorts(device.board_id) : null;
 
     // Load matrix output options if linked to a matrix
     let matrixOutputOptions = null;
@@ -3920,11 +3880,9 @@ class VDAIRControlCard extends HTMLElement {
           ? `/api/vda_ir_control/network_devices/${device.matrix_device_id}`
           : `/api/vda_ir_control/serial_devices/${device.matrix_device_id}`;
 
-        const resp = await fetch(endpoint, {
-          headers: { 'Authorization': `Bearer ${this._hass.auth.data.access_token}` }
-        });
+        const resp = device.matrix_device_type === 'network' ? null : await vdaFetch(this._hass, endpoint);
 
-        if (resp.ok) {
+        if (resp && resp.ok) {
           const matrixDevice = await resp.json();
           const isInput = device.matrix_port_type === 'input';
           const ports = isInput ? (matrixDevice.matrix_inputs || []) : (matrixDevice.matrix_outputs || []);
@@ -3954,6 +3912,7 @@ class VDAIRControlCard extends HTMLElement {
       matrixOutputOptions: matrixOutputOptions
     };
     this._render();
+    if (portsPromise) portsPromise.then(() => this._patchPortGroup('edit'));
 
     // Add event listener for matrix link checkbox after render
     setTimeout(() => {
@@ -4014,11 +3973,9 @@ class VDAIRControlCard extends HTMLElement {
         ? `/api/vda_ir_control/network_devices/${matrixDeviceId}`
         : `/api/vda_ir_control/serial_devices/${matrixDeviceId}`;
 
-      const resp = await fetch(endpoint, {
-        headers: { 'Authorization': `Bearer ${this._hass.auth.data.access_token}` }
-      });
+      const resp = matrixType === 'network' ? null : await vdaFetch(this._hass, endpoint);
 
-      if (resp.ok) {
+      if (resp && resp.ok) {
         const device = await resp.json();
         const ports = isInput ? (device.matrix_inputs || []) : (device.matrix_outputs || []);
         const portType = isInput ? 'Input' : 'Output';
@@ -4114,10 +4071,7 @@ class VDAIRControlCard extends HTMLElement {
     // Tab clicks
     this.shadowRoot.querySelectorAll('.tab').forEach(tab => {
       tab.addEventListener('click', (e) => {
-        this._activeTab = e.target.dataset.tab;
-        this._selectedBoard = null;
-        this._selectedProfile = null;
-        this._render();
+        this._switchTab(e.target.dataset.tab);
       });
     });
 
@@ -4138,12 +4092,11 @@ class VDAIRControlCard extends HTMLElement {
 
     switch (action) {
       case 'select-board':
-        this._selectedBoard = e.target.closest('[data-board-id]').dataset.boardId;
-        await this._loadPorts(this._selectedBoard);
-        break;
-
       case 'configure-ports':
         this._selectedBoard = e.target.closest('[data-board-id]').dataset.boardId;
+        // Show the port section as "Loading ports..." right away; fill it in when the board answers
+        this._portsLoading = true;
+        this._render();
         await this._loadPorts(this._selectedBoard);
         break;
 
@@ -4181,9 +4134,11 @@ class VDAIRControlCard extends HTMLElement {
         this._modal = { type: 'learn-commands', profileId: e.target.dataset.profileId };
         this._learningState = null;
         this._learnInputPorts = [];
-        // Load input ports for the first board
+        this._learnPortsPending = false;
+        // Load input ports for the first board without blocking the modal
         if (this._boards.length > 0) {
-          await this._loadLearnInputPorts(this._boards[0].board_id);
+          this._learnPortsPending = true;
+          this._loadModalPorts('learn', this._boards[0].board_id);
         }
         this._render();
         break;
@@ -4201,9 +4156,12 @@ class VDAIRControlCard extends HTMLElement {
       case 'create-device':
         this._modal = { type: 'create-device' };
         this._deviceOutputPorts = [];
-        // Load output ports for the first board
+        this._outPortsPending = false;
+        await this._ensure(['profiles', 'builtin', 'serial']);
+        // Load output ports for the first board without blocking the modal
         if (this._boards.length > 0) {
-          await this._loadDeviceOutputPorts(this._boards[0].board_id);
+          this._outPortsPending = true;
+          this._loadModalPorts('out', this._boards[0].board_id);
         }
         this._render();
         break;
@@ -4305,8 +4263,11 @@ class VDAIRControlCard extends HTMLElement {
         // Open device creation modal with this profile pre-selected
         this._modal = { type: 'create-device', preselectedProfile: `builtin:${e.target.dataset.profileId}` };
         this._deviceOutputPorts = [];
+        this._outPortsPending = false;
+        await this._ensure(['profiles', 'builtin', 'serial']);
         if (this._boards.length > 0) {
-          await this._loadDeviceOutputPorts(this._boards[0].board_id);
+          this._outPortsPending = true;
+          this._loadModalPorts('out', this._boards[0].board_id);
         }
         this._render();
         break;
@@ -4315,8 +4276,11 @@ class VDAIRControlCard extends HTMLElement {
         // Open device creation modal with this community profile pre-selected
         this._modal = { type: 'create-device', preselectedProfile: `community:${e.target.dataset.profileId}` };
         this._deviceOutputPorts = [];
+        this._outPortsPending = false;
+        await this._ensure(['profiles', 'builtin', 'serial']);
         if (this._boards.length > 0) {
-          await this._loadDeviceOutputPorts(this._boards[0].board_id);
+          this._outPortsPending = true;
+          this._loadModalPorts('out', this._boards[0].board_id);
         }
         this._render();
         break;
@@ -4728,11 +4692,7 @@ class VDAIRControlCard extends HTMLElement {
       const url = deviceType
         ? `/api/vda_ir_control/builtin_profiles?device_type=${deviceType}`
         : '/api/vda_ir_control/builtin_profiles';
-      const resp = await fetch(url, {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
+      const resp = await vdaFetch(this._hass, url);
       if (resp.ok) {
         const data = await resp.json();
         this._builtinProfiles = data.profiles || [];
@@ -4807,9 +4767,8 @@ class VDAIRControlCard extends HTMLElement {
     } catch (e) {
       // Try API fallback
       try {
-        await fetch(`/api/vda_ir_control/profiles/${profileId}`, {
+        await vdaFetch(this._hass, `/api/vda_ir_control/profiles/${profileId}`, {
           method: 'DELETE',
-          headers: { 'Authorization': `Bearer ${this._hass.auth.data.access_token}` },
         });
         await this._loadProfiles();
         this._render();
@@ -4824,9 +4783,8 @@ class VDAIRControlCard extends HTMLElement {
     if (!confirm(`Remove "${profileId}" from local cache? You can re-download it later.`)) return;
 
     try {
-      const response = await fetch(`/api/vda_ir_control/delete_community_profile/${profileId}`, {
+      const response = await vdaFetch(this._hass, `/api/vda_ir_control/delete_community_profile/${profileId}`, {
         method: 'DELETE',
-        headers: { 'Authorization': `Bearer ${this._hass.auth.data.access_token}` },
       });
       const result = await response.json();
       if (result.success) {
@@ -4878,12 +4836,11 @@ class VDAIRControlCard extends HTMLElement {
     const poll = async () => {
       if (!this._learningState?.active || !this._modal) return;
 
+      const pollCtl = new AbortController();
+      const pollTimer = setTimeout(() => pollCtl.abort(), VDA_REQUEST_TIMEOUT_MS);
       try {
-        const resp = await fetch(`/api/vda_ir_control/learning/${boardId}`, {
-          headers: {
-            'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-          },
-        });
+        const resp = await vdaFetch(this._hass, `/api/vda_ir_control/learning/${boardId}`, { signal: pollCtl.signal });
+        clearTimeout(pollTimer);
 
         if (!resp.ok) {
           throw new Error('Failed to get status');
@@ -5172,7 +5129,7 @@ class VDAIRControlCard extends HTMLElement {
         return;
       }
 
-      const resp = await fetch('/api/vda_ir_control/test_connection', {
+      const resp = await vdaFetch(this._hass, '/api/vda_ir_control/test_connection', {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${token}`,
@@ -5244,7 +5201,7 @@ class VDAIRControlCard extends HTMLElement {
       let resp;
       if (driverId) {
         // Create from driver using the driver API
-        resp = await fetch('/api/vda_ir_control/create_from_driver', {
+        resp = await vdaFetch(this._hass, '/api/vda_ir_control/create_from_driver', {
           method: 'POST',
           headers: {
             'Authorization': `Bearer ${token}`,
@@ -5263,7 +5220,7 @@ class VDAIRControlCard extends HTMLElement {
         });
       } else {
         // Create manually without driver
-        resp = await fetch('/api/vda_ir_control/network_devices', {
+        resp = await vdaFetch(this._hass, '/api/vda_ir_control/network_devices', {
           method: 'POST',
           headers: {
             'Authorization': `Bearer ${token}`,
@@ -5306,11 +5263,8 @@ class VDAIRControlCard extends HTMLElement {
 
   async _deleteNetworkDevice(deviceId) {
     try {
-      const resp = await fetch(`/api/vda_ir_control/network_devices/${deviceId}`, {
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/network_devices/${deviceId}`, {
         method: 'DELETE',
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
       });
 
       if (resp.ok) {
@@ -5346,10 +5300,9 @@ class VDAIRControlCard extends HTMLElement {
     }
 
     try {
-      const resp = await fetch(`/api/vda_ir_control/network_devices/${deviceId}/commands`, {
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/network_devices/${deviceId}/commands`, {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -5389,11 +5342,8 @@ class VDAIRControlCard extends HTMLElement {
 
   async _deleteNetworkCommand(deviceId, commandId) {
     try {
-      const resp = await fetch(`/api/vda_ir_control/network_devices/${deviceId}/commands/${commandId}`, {
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/network_devices/${deviceId}/commands/${commandId}`, {
         method: 'DELETE',
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
       });
 
       if (resp.ok) {
@@ -5424,7 +5374,7 @@ class VDAIRControlCard extends HTMLElement {
       const token = this._hass?.auth?.data?.access_token ||
                    this._hass?.connection?.options?.auth?.accessToken || '';
 
-      const resp = await fetch(`/api/vda_ir_control/network_devices/${deviceId}/send`, {
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/network_devices/${deviceId}/send`, {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${token}`,
@@ -5482,7 +5432,7 @@ class VDAIRControlCard extends HTMLElement {
         return;
       }
 
-      const resp = await fetch('/api/vda_ir_control/test_connection', {
+      const resp = await vdaFetch(this._hass, '/api/vda_ir_control/test_connection', {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${token}`,
@@ -5578,10 +5528,9 @@ class VDAIRControlCard extends HTMLElement {
     }
 
     try {
-      const resp = await fetch('/api/vda_ir_control/serial_devices', {
+      const resp = await vdaFetch(this._hass, '/api/vda_ir_control/serial_devices', {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(deviceData),
@@ -5608,11 +5557,7 @@ class VDAIRControlCard extends HTMLElement {
   async _applySerialProfileToDevice(deviceId, profileId) {
     try {
       // Fetch profile apply data
-      const profileResp = await fetch(`/api/vda_ir_control/serial_profiles/${profileId}/apply`, {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
+      const profileResp = await vdaFetch(this._hass, `/api/vda_ir_control/serial_profiles/${profileId}/apply`);
 
       if (!profileResp.ok) {
         console.error('Failed to fetch profile data');
@@ -5624,10 +5569,9 @@ class VDAIRControlCard extends HTMLElement {
 
       // Add each command from the profile
       for (const [cmdId, cmd] of Object.entries(commands)) {
-        await fetch(`/api/vda_ir_control/serial_devices/${deviceId}/commands`, {
+        await vdaFetch(this._hass, `/api/vda_ir_control/serial_devices/${deviceId}/commands`, {
           method: 'POST',
           headers: {
-            'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
             'Content-Type': 'application/json',
           },
           body: JSON.stringify(cmd),
@@ -5636,10 +5580,9 @@ class VDAIRControlCard extends HTMLElement {
 
       // If it's a matrix profile with routing/query templates, update the device
       if (profileData.routing_template || profileData.query_template) {
-        await fetch(`/api/vda_ir_control/serial_devices/${deviceId}`, {
+        await vdaFetch(this._hass, `/api/vda_ir_control/serial_devices/${deviceId}`, {
           method: 'PUT',
           headers: {
-            'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
@@ -5649,7 +5592,7 @@ class VDAIRControlCard extends HTMLElement {
         });
       }
 
-      console.log(`Applied profile ${profileId} to device ${deviceId}`);
+      vdaLog(`Applied profile ${profileId} to device ${deviceId}`);
     } catch (e) {
       console.error('Failed to apply profile to device:', e);
     }
@@ -5657,11 +5600,8 @@ class VDAIRControlCard extends HTMLElement {
 
   async _deleteSerialDevice(deviceId) {
     try {
-      const resp = await fetch(`/api/vda_ir_control/serial_devices/${deviceId}`, {
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/serial_devices/${deviceId}`, {
         method: 'DELETE',
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
       });
 
       if (resp.ok) {
@@ -5718,10 +5658,9 @@ class VDAIRControlCard extends HTMLElement {
         : '/api/vda_ir_control/device_groups';
       const method = isEdit ? 'PUT' : 'POST';
 
-      const resp = await fetch(url, {
+      const resp = await vdaFetch(this._hass, url, {
         method,
         headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(groupData),
@@ -5743,11 +5682,8 @@ class VDAIRControlCard extends HTMLElement {
 
   async _deleteDeviceGroup(groupId) {
     try {
-      const resp = await fetch(`/api/vda_ir_control/device_groups/${groupId}`, {
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/device_groups/${groupId}`, {
         method: 'DELETE',
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
       });
 
       if (resp.ok) {
@@ -5764,10 +5700,9 @@ class VDAIRControlCard extends HTMLElement {
 
   async _sendGroupPower(groupId, action) {
     try {
-      const resp = await fetch(`/api/vda_ir_control/device_groups/${groupId}/power`, {
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/device_groups/${groupId}/power`, {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ action }),
@@ -5814,10 +5749,9 @@ class VDAIRControlCard extends HTMLElement {
     }
 
     try {
-      const resp = await fetch(`/api/vda_ir_control/serial_devices/${deviceId}/commands`, {
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/serial_devices/${deviceId}/commands`, {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -5857,11 +5791,8 @@ class VDAIRControlCard extends HTMLElement {
 
   async _deleteSerialCommand(deviceId, commandId) {
     try {
-      const resp = await fetch(`/api/vda_ir_control/serial_devices/${deviceId}/commands/${commandId}`, {
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/serial_devices/${deviceId}/commands/${commandId}`, {
         method: 'DELETE',
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
       });
 
       if (resp.ok) {
@@ -5888,10 +5819,9 @@ class VDAIRControlCard extends HTMLElement {
     this._render();
 
     try {
-      const resp = await fetch(`/api/vda_ir_control/serial_devices/${deviceId}/send`, {
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/serial_devices/${deviceId}/send`, {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -5933,11 +5863,7 @@ class VDAIRControlCard extends HTMLElement {
       if (!device) return;
 
       // For serial devices, we check the state endpoint
-      const resp = await fetch(`/api/vda_ir_control/serial_devices/${deviceId}/state`, {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/serial_devices/${deviceId}/state`);
 
       const result = await resp.json();
       this._serialTestResult = {
@@ -5999,10 +5925,9 @@ class VDAIRControlCard extends HTMLElement {
         ? `/api/vda_ir_control/ha_devices/${deviceId}`
         : '/api/vda_ir_control/ha_devices';
 
-      const resp = await fetch(url, {
+      const resp = await vdaFetch(this._hass, url, {
         method,
         headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(payload),
@@ -6042,10 +5967,9 @@ class VDAIRControlCard extends HTMLElement {
     });
 
     try {
-      const resp = await fetch(`/api/vda_ir_control/ha_devices/${deviceId}/channels`, {
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/ha_devices/${deviceId}/channels`, {
         method: 'PUT',
         headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ channels }),
@@ -6067,11 +5991,8 @@ class VDAIRControlCard extends HTMLElement {
 
   async _deleteHADevice(deviceId) {
     try {
-      const resp = await fetch(`/api/vda_ir_control/ha_devices/${deviceId}`, {
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/ha_devices/${deviceId}`, {
         method: 'DELETE',
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
       });
 
       if (resp.ok) {
@@ -6113,11 +6034,7 @@ class VDAIRControlCard extends HTMLElement {
     if (!matrixDeviceId) return;
 
     try {
-      const resp = await fetch(`/api/vda_ir_control/serial_devices/${matrixDeviceId}`, {
-        headers: {
-          'Authorization': `Bearer ${this._hass.auth.data.access_token}`,
-        },
-      });
+      const resp = await vdaFetch(this._hass, `/api/vda_ir_control/serial_devices/${matrixDeviceId}`);
 
       if (resp.ok) {
         const matrixDevice = await resp.json();
@@ -6149,3 +6066,5 @@ window.customCards.push({
   name: 'VDA IR Control',
   description: 'Management card for VDA IR Control system',
 });
+
+console.info('VDA IR Control Card v1.9.1');

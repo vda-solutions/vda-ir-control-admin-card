@@ -91,6 +91,11 @@ All interface icons use crisp SVG graphics for optimal display at any resolution
 
 ## Changelog
 
+### v1.9.1
+- Faster load: the card paints immediately and loads each tab's data on first use; slow requests (community profiles, board ports) no longer block rendering and time out after 8 s
+- Refreshes the access token automatically on long-open pages
+- Removed the unused dashboard card editor reference and noisy debug logging
+
 ### v1.9.0
 - Projector screen linking - link screens to trigger devices (projectors)
 - Configurable screen delay timing for precise positioning
